@@ -128,26 +128,32 @@ impl<'meta> Index<'meta> {
         };
 
         // Keep an index of renamed crates, mapping from _ normalized name to actual name.
-        // Only the root package's renames matter. We don't attempt to merge different
-        // rename choices made by different workspace members.
-        let dep_renamed: HashMap<String, &'meta str> = root_pkg
+        // Public dependencies come from every workspace member, so rename metadata must
+        // come from the same set. Otherwise virtual workspaces drop all renames and emit
+        // duplicate public aliases when two versions of a crate are direct dependencies.
+        let mut dep_renamed: HashMap<String, &'meta str> = HashMap::default();
+        for dep in root_pkg
             .iter()
             .flat_map(|root_pkg| &root_pkg.dependencies)
-            .filter_map(|dep| {
-                let rename = dep.rename.as_deref()?;
-                Some((rename.replace('-', "_"), rename))
-            })
-            .collect();
+            .chain(
+                index
+                    .workspace_members
+                    .iter()
+                    .flat_map(|member| &member.dependencies),
+            )
+        {
+            let Some(rename) = dep.rename.as_deref() else {
+                continue;
+            };
+            insert_dependency_rename(&mut dep_renamed, rename)?;
+        }
 
         // Compute public set, with pkgid mapped to rename if it has one. Public set is
         // anything in top_levels, or first-order dependencies of any workspace member.
-        index.public_targets = index
-            .workspace_members
-            .iter()
-            .flat_map(|member| &index.pkgid_to_node[&member.id].deps)
-            .flat_map(|node_dep| {
+        for member in &index.workspace_members {
+            for node_dep in &index.pkgid_to_node[&member.id].deps {
                 let pkg = &index.pkgid_to_pkg[&node_dep.pkg];
-                node_dep.dep_kinds.iter().map(|dep_kind| {
+                for dep_kind in &node_dep.dep_kinds {
                     let name = node_dep
                         .name
                         .as_deref()
@@ -155,16 +161,22 @@ impl<'meta> Index<'meta> {
                         .unwrap();
                     let target_req = dep_kind.target_req();
                     let opt_rename = dep_renamed.get(name).cloned();
-                    ((pkg.id, target_req), opt_rename)
-                })
-            })
-            .chain(top_levels.iter().flat_map(|&pkgid| {
-                [
-                    ((pkgid, TargetReq::Lib), None),
-                    ((pkgid, TargetReq::EveryBin), None),
-                ]
-            }))
-            .collect::<BTreeMap<_, _>>();
+                    merge_public_target(
+                        &mut index.public_targets,
+                        (pkg.id, target_req),
+                        opt_rename,
+                    )?;
+                }
+            }
+        }
+        if let Some(pkgid) = top_levels {
+            merge_public_target(&mut index.public_targets, (pkgid, TargetReq::Lib), None)?;
+            merge_public_target(
+                &mut index.public_targets,
+                (pkgid, TargetReq::EveryBin),
+                None,
+            )?;
+        }
 
         for (&(id, _), &rename) in &index.public_targets {
             index.public_packages.insert(id, rename);
@@ -351,6 +363,49 @@ impl<'meta> Index<'meta> {
                 dep_kind,
             })
     }
+}
+
+fn insert_dependency_rename<'meta>(
+    renames: &mut HashMap<String, &'meta str>,
+    rename: &'meta str,
+) -> anyhow::Result<()> {
+    let normalized = rename.replace('-', "_");
+    if let Some(existing) = renames.insert(normalized.clone(), rename)
+        && existing != rename
+    {
+        bail!(
+            "Conflicting dependency renames `{existing}` and `{rename}` normalize to `{normalized}`"
+        );
+    }
+    Ok(())
+}
+
+fn merge_public_target<'meta>(
+    targets: &mut BTreeMap<(PackageId, TargetReq<'meta>), Option<&'meta str>>,
+    key: (PackageId, TargetReq<'meta>),
+    rename: Option<&'meta str>,
+) -> anyhow::Result<()> {
+    match targets.entry(key) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(rename);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let existing = *entry.get();
+            match (existing, rename) {
+                (None, Some(rename)) => {
+                    entry.insert(Some(rename));
+                }
+                (Some(existing), Some(rename)) if existing != rename => {
+                    bail!(
+                        "Conflicting public dependency renames `{existing}` and `{rename}` for package {}",
+                        entry.key().0
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Information referenced while computing feature resolution for an Index.
@@ -840,4 +895,62 @@ fn platforms_for_dependency<'meta>(
         dep_platforms.extend(&platform_config.execution_platforms);
     }
     dep_platforms
+}
+
+#[cfg(test)]
+mod tests {
+    use cargo::util::interning::InternedString;
+    use semver::Version;
+
+    use super::*;
+
+    fn test_package_id() -> PackageId {
+        let source_id = cargo::core::SourceId::from_url(
+            "registry+https://github.com/rust-lang/crates.io-index",
+        )
+        .unwrap();
+        PackageId::new(
+            InternedString::new("example"),
+            Version::parse("1.0.0").unwrap(),
+            source_id,
+        )
+    }
+
+    #[test]
+    fn dependency_renames_accept_identical_values() {
+        let mut renames = HashMap::default();
+        insert_dependency_rename(&mut renames, "getrandom-03").unwrap();
+        insert_dependency_rename(&mut renames, "getrandom-03").unwrap();
+        assert_eq!(renames["getrandom_03"], "getrandom-03");
+    }
+
+    #[test]
+    fn dependency_renames_reject_normalized_collisions() {
+        let mut renames = HashMap::default();
+        insert_dependency_rename(&mut renames, "getrandom-03").unwrap();
+        let error = insert_dependency_rename(&mut renames, "getrandom_03").unwrap_err();
+        assert!(error.to_string().contains("Conflicting dependency renames"));
+    }
+
+    #[test]
+    fn public_target_prefers_declared_rename() {
+        let mut targets = BTreeMap::new();
+        let key = (test_package_id(), TargetReq::Lib);
+        merge_public_target(&mut targets, key, None).unwrap();
+        merge_public_target(&mut targets, key, Some("example_v1")).unwrap();
+        assert_eq!(targets[&key], Some("example_v1"));
+    }
+
+    #[test]
+    fn public_target_rejects_distinct_renames() {
+        let mut targets = BTreeMap::new();
+        let key = (test_package_id(), TargetReq::Lib);
+        merge_public_target(&mut targets, key, Some("example_v1")).unwrap();
+        let error = merge_public_target(&mut targets, key, Some("example_one")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Conflicting public dependency renames")
+        );
+    }
 }
